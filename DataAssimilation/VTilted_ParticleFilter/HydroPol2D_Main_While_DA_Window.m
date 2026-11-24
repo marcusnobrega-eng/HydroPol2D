@@ -407,7 +407,6 @@ end
 
 %% #################### Main Loop (HydroPol2D)  ################ %
 
-profile on
 if ~exist('DA_window_end_h', 'var') || isempty(DA_window_end_h)
     DA_window_end_h = running_control.routing_time;
 end
