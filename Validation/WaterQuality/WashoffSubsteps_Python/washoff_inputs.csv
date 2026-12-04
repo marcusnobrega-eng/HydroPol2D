@@ -7,3 +7,4 @@ C_4,1.3
 min_Bt,0.5
 cell_area_m2,100
 dt_s,120
+depth_after_mm,11 5 11 5 2 8 2 8 5 11 5 11

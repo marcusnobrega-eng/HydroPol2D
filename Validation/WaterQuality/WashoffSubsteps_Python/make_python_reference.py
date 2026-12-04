@@ -1,11 +1,11 @@
-"""Reference for VAL-WQ-SUBSTEP-001 from HydroPol2D-Python's grid wash-off kernel.
+"""Reference for VAL-WQ-WATERLIMIT-001 from Studio's water-limited grid wash-off.
 
 Reads washoff_inputs.csv (written by run_washoff_substep_check.m) and writes
 python_reference.csv. Run with the HydroPol2D-Python venv:
 
     PYTHONPATH=<HydroPol2D-Python>/src <venv>/bin/python make_python_reference.py
 
-Made with HydroPol2D-Python release/studio-0.9.0rc2 at b5f224b. MATLAB's C_3 is
+Made with HydroPol2D-Python release/studio-0.10.0. MATLAB's C_3 is
 per hour (W in kg/h); Python's coefficient is per second, so it gets C_3/3600.
 """
 
@@ -41,6 +41,7 @@ step = mass_based_washoff_step(
     minimum_buildup_kg_m2=float(rows["min_Bt"][0]) / 1000.0,
     cell_area_m2=float(rows["cell_area_m2"][0]),
     dt_s=float(rows["dt_s"][0]),
+    water_volume_m3=rows["depth_after_mm"].reshape(NY, NX) / 1000.0 * float(rows["cell_area_m2"][0]),
 )
 with (HERE / "python_reference.csv").open("w", newline="") as handle:
     writer = csv.writer(handle)

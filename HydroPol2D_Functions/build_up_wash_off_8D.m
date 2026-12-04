@@ -1,18 +1,18 @@
-function [B_t,P_conc,Out_Conc,tmin_wq,tot_W_out,mass_lost,Tot_Washed] = build_up_wash_off_8D(C_3,C_4,qout_left_t,qout_right_t,qout_up_t,qout_down_t,outlet_flow,qout_ne_t,qout_se_t,qout_sw_t,qout_nw_t,B_t,time_step,nx_max,ny_max,cell_area,outlet_index,idx_nan_5,flag_wq_model,mass_lost,Tot_Washed,Bmin,Bmax,min_Bt)
+function [B_t,P_conc,Out_Conc,tmin_wq,tot_W_out,mass_lost,Tot_Washed] = build_up_wash_off_8D(C_3,C_4,qout_left_t,qout_right_t,qout_up_t,qout_down_t,outlet_flow,qout_ne_t,qout_se_t,qout_sw_t,qout_nw_t,B_t,time_step,nx_max,ny_max,cell_area,outlet_index,idx_nan_5,flag_wq_model,mass_lost,Tot_Washed,Bmin,Bmax,min_Bt,d_t)
 % % % % % % % % % % % % % % % % % % % % % % % % % % % % % % % % % %
 %                                                                 %
 %                 Produced by Marcus Nobrega Gomes Junior         %
 %                 e-mail:marcusnobrega.engcivil@gmail.com         %
 %                           September 2021                        %
 %                                                                 %
-%                 Last Updated: 1 July, 2022                      %
+%                 Last Updated: 4 December, 2026                 %
 %          Goal: Solve the Build-up and Wash-off Model            %
 
 %% Pollutant Rate Flux
 % --------------- Vector of Flows  % ---------------
 % 3 dim array with pages 1, 2, 3, 4, and 5 being left, right, up, down, and
 % outlet flow rates in mm/hr
-q_out_t = cat(3,qout_left_t,qout_right_t,qout_up_t,qout_down_t,outlet_flow,qout_ne_t,qout_se_t,qout_sw_t,qout_nw_t); % mm/h
+q_out_t = max(cat(3,qout_left_t,qout_right_t,qout_up_t,qout_down_t,outlet_flow,qout_ne_t,qout_se_t,qout_sw_t,qout_nw_t),0); % mm/h, outflow only
 large_timestep = 10; % seconds
 idx_bt_1 = ((B_t*1000/cell_area < min_Bt) + isnan(B_t) + isinf(B_t)) > 0; % Values below 1 g / m2
 idx_bt = repmat(idx_bt_1,1,1,9);
@@ -37,6 +37,14 @@ else
     W_out_t = C_3.*(q_out_t/1000/3600*cell_area).^(C_4).*B_t; % kg/hr (mass based curve in terms of velocity)
 end
 W_out_t(idx_bt) = 0; % No flux if mass is too low (below 1 g/m2)
+% Water-limited wash-off (as in HydroPol2D Studio): no face carries more
+% than its water can. d_t is the depth left after the step (mm).
+q_m3s = q_out_t/1000/3600*cell_area;                 % m3/s per face (9 pages)
+water_m3 = max(d_t,0)/1000*cell_area + sum(q_m3s,3)*time_step*60;
+wet = water_m3 > 0 & ~idx_nan_5(:,:,1);
+mixed = zeros(size(B_t),'like',B_t);
+mixed(wet) = B_t(wet)./water_m3(wet);
+W_out_t = min(W_out_t, mixed.*q_m3s*3600);           % kg/h per face
 % --------------- Total Outflows per Cell  % ---------------
 tot_W_out = sum(W_out_t,3); % kg/hr
 tot_q_out = sum(q_out_t,3); % mm/hr
@@ -122,6 +130,10 @@ if min(min(B_t_mid)) < 0 || tmin_wq < time_step*60 % Break time-step internally
         tot_W_out = sum(W_out_t,3); % kg/hr
         tot_W_out(idx_bt_1) = 0; % No flux if mass is too low (below 1 g/m2)
         W_out_t(idx_bt) = 0; % No flux if mass is too low (below 1 g/m2)
+        mixed = zeros(size(B_t),'like',B_t);     % water-limited, with this sub-step's mass
+        mixed(wet) = B_t(wet)./water_m3(wet);
+        W_out_t = min(W_out_t, mixed.*q_m3s*3600); % kg/h per face
+        tot_W_out = sum(W_out_t,3);
         % --------------- Assigning Washoff Rates for Each Direction   % ---------------%
         W_out_left_t = W_out_t(:,:,1);
         W_out_right_t = W_out_t(:,:,2);
