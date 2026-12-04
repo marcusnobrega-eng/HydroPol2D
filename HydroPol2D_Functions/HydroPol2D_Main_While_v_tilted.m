@@ -243,7 +243,6 @@ mass_balance_history.count         = 0;
 
 %% #################### Main Loop (HydroPol2D)  ################ %
 
-profile on
 while t <= (running_control.routing_time + running_control.min_time_step/60) % Running up to the end of the simulation
     %tic
     try
