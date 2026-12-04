@@ -21,15 +21,23 @@ function [qout_left,qout_right,qout_up,qout_down,outlet_flow,d_t,I_tot_end_cell,
 %   hu = unit discharge in x direction [m^2/s], positive east/right
 %   hv = unit discharge in y direction [m^2/s], positive north/up
 %
-% Robustness features:
-%   1) Hydrostatic reconstruction for bed-slope source terms.
-%   2) HLL Riemann flux for full momentum.
-%   3) Positivity-preserving draining limiter for wetting/drying fronts.
-%   4) Semi-implicit Manning friction update.
-%   5) DEM NaNs and idx_nan cells are treated as inactive solid walls.
-%   6) Closed reflective/no-normal-flow boundaries everywhere except the
-%      outlet, which is handled as an explicit sink using normal/critical
-%      flow logic equivalent to the local-inertial version.
+% Well-balanced HLL scheme (the same scheme as HydroPol2D Studio 0.10):
+%   1) Exact implicit Manning friction on the momentum, before the fluxes.
+%   2) HLL Riemann fluxes with hydrostatic reconstruction (Audusse et al.
+%      2004), so still water on a stepped raster bed stays at rest.
+%   3) Positivity-preserving draining limiter on the HLL fluxes; the
+%      hydrostatic bed corrections are not scaled by it.
+%   4) Conservative momentum update (no momentum rescaling in draining
+%      cells), so the dam-break error falls with the cell size.
+%   5) DEM NaNs and idx_nan cells are inactive solid walls.
+%   6) Every exterior face, outlet faces included, carries the hydrostatic
+%      wall pressure; outlets drain as an explicit normal/critical-flow sink
+%      through their faces, as in the local-inertial model.
+%
+% Rain sheet flow thinner than the height step between cells runs off late
+% with this scheme (canonical V-tilted, 20 m cells: NSE 0.885 against 0.975
+% for local inertial). Use local inertial for rain on hillslopes and full
+% momentum for dam breaks, river floods and fine urban grids.
 %
 % Important storage convention:
 %   outflow(:,:,1) = x-face mass flux converted to HydroPol2D mm/h units
@@ -45,9 +53,7 @@ function [qout_left,qout_right,qout_up,qout_down,outlet_flow,d_t,I_tot_end_cell,
 %   - Lookup-table subgrid mode uses representative depth above subgrid
 %     invert for momentum, but applies continuity in volume space through
 %     SubgridTables.volume_cell.
-%   - flag_numerical_scheme is accepted for interface compatibility. The
-%     default is HLL with a continuous-bed source treatment; hydrostatic
-%     reconstruction is available as an explicit stepped-bathymetry option.
+%   - flag_numerical_scheme is accepted for interface compatibility.
 % -------------------------------------------------------------------------
 
 %% ------------------------------------------------------------------------
@@ -105,41 +111,6 @@ dt = time_step * 60;          % [s]
 % Do not use this to limit the outlet sink; the outlet can drain to h_min.
 h_dry = max(d_tolerance/1000, 1.0e-12);
 h_min = 0.0;
-
-%% ------------------------------------------------------------------------
-% Source/friction treatment switches
-% -------------------------------------------------------------------------
-% flag_HR_full_momentum:
-%   1 = hydrostatic reconstruction for complex terrain
-%   0 = raw HLL fluxes + explicit/forecast bed-slope source
-%
-% flag_source_friction_predictor:
-%   1 = apply exact implicit Manning friction before computing HLL fluxes;
-%       add centred bed-slope acceleration only in the raw-HLL branch.
-%
-% flag_post_flux_friction_corrector:
-%   0 = no second friction damping after the flux update
-%   1 = optional light post-flux correction
-% -------------------------------------------------------------------------
-
-% The raw-HLL/continuous-bed source treatment remains the default for the
-% established plane and rainfall-runoff benchmarks. Hydrostatic
-% reconstruction is an explicit option for stepped bathymetry; its
-% bed-force correction must not be combined with the centered-slope
-% predictor below.
-flag_HR_full_momentum = 0;
-
-flag_source_friction_predictor = 1;
-flag_post_flux_friction_corrector = 0;
-post_flux_friction_fraction = 0.50;
-
-% Optional override: set Outlet_Properties.flag_HR_full_momentum = 1
-% to activate hydrostatic reconstruction for stepped bathymetry runs.
-if exist('Outlet_Properties','var') && isstruct(Outlet_Properties) && ...
-        isfield(Outlet_Properties,'flag_HR_full_momentum') && ...
-        ~isempty(Outlet_Properties.flag_HR_full_momentum)
-    flag_HR_full_momentum = Outlet_Properties.flag_HR_full_momentum;
-end
 
 % Coarse-grid full-momentum version.
 Qc  = 0; Qf  = 0; Qci = 0; Qfi = 0;
@@ -211,17 +182,17 @@ eta(~active) = NaN;
 %   wall_up    : north/up face is a reflective wall
 %   wall_down  : south/down face is a reflective wall
 %
-% Outlet faces from Outlet_Properties are excluded from the reflective wall
-% masks; they are handled later by the outlet sink logic.
+% Outlet faces are walls here too (as in Studio): the outlet sink below
+% removes their water, and the wall pressure keeps still water at rest.
 % -------------------------------------------------------------------------
 [wall_left, wall_right, wall_up, wall_down] = ...
-    build_reflective_wall_face_masks(active, Outlet_Properties);
+    build_reflective_wall_face_masks(active);
 
 %% ------------------------------------------------------------------------
 % Manning roughness squared
 % -------------------------------------------------------------------------
-% Needed before the flux calculation because the source/friction predictor
-% uses n^2 to relax the predicted momentum before HLL fluxes are computed.
+% Needed before the flux calculation: friction relaxes the momentum before
+% the HLL fluxes are computed.
 % -------------------------------------------------------------------------
 
 if isempty(roughness_squared)
@@ -245,84 +216,28 @@ n2(~isfinite(n2) | n2 < 0) = 0;
 [hu,hv] = clean_momentum(hu, hv, h, h_dry, active);
 
 %% ------------------------------------------------------------------------
-% 1B. Bed-slope + exact implicit Manning friction predictor
+% 1B. Exact implicit Manning friction before the fluxes
 % -------------------------------------------------------------------------
-% Current problem:
-%   If HLL fluxes are computed using only old hu/hv, the rainfall-added
-%   water has to wait for source terms to create momentum. This delays the
-%   rising limb for normal Manning n.
-%
-% New predictor:
-%   1) in the raw-HLL branch only, accelerate momentum with bed slope:
-%        hu_star = hu - dt*g*h*dz/dx
-%        hv_star = hv - dt*g*h*dz/dy
-%      Hydrostatic reconstruction already includes the discrete bed-force
-%      correction in its left/right face momentum fluxes. Applying this
-%      predictor there would count gravity twice.
-%
-%   2) relax hu_star/hv_star with exact pointwise implicit Manning friction.
-%
-%   3) use hu_flux/hv_flux to compute HLL fluxes in this same time step.
+% The fluxes of this step use the friction-relaxed momentum, so rain added
+% to a cell does not wait a step for its momentum. Hydrostatic
+% reconstruction supplies the bed force in its face fluxes, so there is no
+% separate bed-slope source.
 % -------------------------------------------------------------------------
-
-hu_flux = hu;
-hv_flux = hv;
-
-use_source_friction_predictor = false;
-
-if flag_source_friction_predictor == 1
-
-    hu_star = hu;
-    hv_star = hv;
-
-    if flag_HR_full_momentum == 0
-        [dzdx,dzdy] = compute_centered_bed_gradients(z_dem, active, dx);
-
-        hu_star = hu - dt .* g .* h .* dzdx;
-        hv_star = hv - dt .* g .* h .* dzdy;
-    end
-
-    hu_star(~active) = 0;
-    hv_star(~active) = 0;
-
-    [hu_flux,hv_flux] = apply_manning_friction_exact_implicit( ...
-        hu_star, hv_star, h, n2, dt, g, h_dry, active);
-
-    [hu_flux,hv_flux] = clean_momentum(hu_flux, hv_flux, h, h_dry, active);
-
-    use_source_friction_predictor = true;
-
-end
+[hu_flux,hv_flux] = apply_manning_friction_exact_implicit( ...
+    hu, hv, h, n2, dt, g, h_dry, active);
+[hu_flux,hv_flux] = clean_momentum(hu_flux, hv_flux, h, h_dry, active);
 
 %% ------------------------------------------------------------------------
-% 2. HLL full-momentum fluxes
+% 2. HLL fluxes with hydrostatic reconstruction
 % -------------------------------------------------------------------------
-% flag_HR_full_momentum = 1:
-%   hydrostatic reconstruction + well-balanced topographic source treatment
-%
-% flag_HR_full_momentum = 0:
-%   raw HLL fluxes + explicit bed-slope source term added later
+% Cx_L/Cx_R and Cy_S/Cy_N are the hydrostatic bed corrections of the face
+% momentum fluxes, kept apart so that the draining limiter does not scale
+% them.
 % -------------------------------------------------------------------------
-
-if flag_HR_full_momentum == 1
-
-    [Fx_h,Fx_hu_L,Fx_hu_R,Fx_hv_L,Fx_hv_R, ...
-     Fy_h,Fy_hu_S,Fy_hu_N,Fy_hv_S,Fy_hv_N,Hf_x,Hf_y] = ...
-        compute_hr_hll_fluxes(h, hu_flux, hv_flux, z_dem, active, g, h_dry);
-
-    apply_explicit_bed_source = false;
-
-else
-
-    [Fx_h,Fx_hu_L,Fx_hu_R,Fx_hv_L,Fx_hv_R, ...
-     Fy_h,Fy_hu_S,Fy_hu_N,Fy_hv_S,Fy_hv_N,Hf_x,Hf_y] = ...
-        compute_raw_hll_fluxes_no_hr(h, hu_flux, hv_flux, active, g, h_dry);
-
-    % If the source/friction predictor is active, do NOT add the bed-slope
-    % source again after the flux update.
-    apply_explicit_bed_source = ~use_source_friction_predictor;
-
-end
+[Fx_h,Fx_hu_L,Fx_hu_R,Fx_hv_L,Fx_hv_R, ...
+ Fy_h,Fy_hu_S,Fy_hu_N,Fy_hv_S,Fy_hv_N,Hf_x,Hf_y, ...
+ Cx_L,Cx_R,Cy_S,Cy_N] = ...
+    compute_hr_hll_fluxes(h, hu_flux, hv_flux, z_dem, active, g, h_dry);
 
 %% ------------------------------------------------------------------------
 % 3. Positivity-preserving draining limiter
@@ -345,25 +260,19 @@ Vol_Flux = dt * dx * ( ...
 %% ------------------------------------------------------------------------
 % 5. Conservative momentum update from corrected momentum fluxes
 % -------------------------------------------------------------------------
-% If the pre-flux source/friction predictor is active, the conservative
-% state used for this step starts from hu_flux/hv_flux, not old hu/hv.
+% The step starts from the friction-relaxed momentum hu_flux/hv_flux.
 % -------------------------------------------------------------------------
 
-if use_source_friction_predictor
-    hu_new = hu_flux;
-    hv_new = hv_flux;
-else
-    hu_new = hu;
-    hv_new = hv;
-end
+hu_new = hu_flux;
+hv_new = hv_flux;
 
 % X faces, j = 1:nx-1
 if nx > 1
     areaL = C_a(:,1:end-1);
     areaR = C_a(:,2:end);
 
-    hu_new(:,1:end-1) = hu_new(:,1:end-1) - dt*dx .* Fx_hu_L(:,1:end-1) ./ areaL;
-    hu_new(:,2:end)   = hu_new(:,2:end)   + dt*dx .* Fx_hu_R(:,1:end-1) ./ areaR;
+    hu_new(:,1:end-1) = hu_new(:,1:end-1) - dt*dx .* (Fx_hu_L(:,1:end-1) + Cx_L(:,1:end-1)) ./ areaL;
+    hu_new(:,2:end)   = hu_new(:,2:end)   + dt*dx .* (Fx_hu_R(:,1:end-1) + Cx_R(:,1:end-1)) ./ areaR;
 
     hv_new(:,1:end-1) = hv_new(:,1:end-1) - dt*dx .* Fx_hv_L(:,1:end-1) ./ areaL;
     hv_new(:,2:end)   = hv_new(:,2:end)   + dt*dx .* Fx_hv_R(:,1:end-1) ./ areaR;
@@ -377,8 +286,8 @@ if ny > 1
     hu_new(2:end,:)   = hu_new(2:end,:)   - dt*dx .* Fy_hu_S(2:end,:) ./ areaS;
     hu_new(1:end-1,:) = hu_new(1:end-1,:) + dt*dx .* Fy_hu_N(2:end,:) ./ areaN;
 
-    hv_new(2:end,:)   = hv_new(2:end,:)   - dt*dx .* Fy_hv_S(2:end,:) ./ areaS;
-    hv_new(1:end-1,:) = hv_new(1:end-1,:) + dt*dx .* Fy_hv_N(2:end,:) ./ areaN;
+    hv_new(2:end,:)   = hv_new(2:end,:)   - dt*dx .* (Fy_hv_S(2:end,:) + Cy_S(2:end,:)) ./ areaS;
+    hv_new(1:end-1,:) = hv_new(1:end-1,:) + dt*dx .* (Fy_hv_N(2:end,:) + Cy_N(2:end,:)) ./ areaN;
 end
 
 %% ------------------------------------------------------------------------
@@ -411,52 +320,6 @@ else
     h_new = h + Vol_Flux ./ C_a;
     h_new(~active) = 0;
     h_new = max(h_new, 0);
-end
-
-% If a cell was drained strongly, scale momentum consistently.
-scale_h = ones(size(h), 'like', h);
-wet_old = h > h_dry;
-scale_h(wet_old) = min(1, h_new(wet_old) ./ max(h(wet_old), h_dry));
-hu_new = hu_new .* scale_h;
-hv_new = hv_new .* scale_h;
-
-%% ------------------------------------------------------------------------
-% Explicit bed-slope source for non-hydrostatic-reconstruction test
-% -------------------------------------------------------------------------
-% Momentum source:
-%   dhu/dt = -g h dz/dx
-%   dhv/dt = -g h dz/dy
-%
-% Here hv is positive north/up, so dz/dy is computed with y positive upward.
-% -------------------------------------------------------------------------
-
-if apply_explicit_bed_source
-
-    [dzdx,dzdy] = compute_centered_bed_gradients(z_dem, active, dx);
-
-    hu_new = hu_new - dt .* g .* h_new .* dzdx;
-    hv_new = hv_new - dt .* g .* h_new .* dzdy;
-
-    hu_new(~active) = 0;
-    hv_new(~active) = 0;
-
-end
-
-%% ------------------------------------------------------------------------
-% 6. Optional post-flux exact implicit Manning friction corrector
-% -------------------------------------------------------------------------
-% The main friction treatment is now done BEFORE the HLL flux computation.
-% Therefore, by default we do not apply a second full friction damping here,
-% otherwise the rising limb can become over-damped.
-% -------------------------------------------------------------------------
-
-if flag_post_flux_friction_corrector == 1
-
-    dt_corr = post_flux_friction_fraction * dt;
-
-    [hu_new,hv_new] = apply_manning_friction_exact_implicit( ...
-        hu_new, hv_new, h_new, n2, dt_corr, g, h_dry, active);
-
 end
 
 [hu_new,hv_new] = clean_momentum(hu_new, hv_new, h_new, h_dry, active);
@@ -760,7 +623,8 @@ hv(~iswet) = 0;
 end
 
 function [Fx_h,Fx_hu_L,Fx_hu_R,Fx_hv_L,Fx_hv_R, ...
-          Fy_h,Fy_hu_S,Fy_hu_N,Fy_hv_S,Fy_hv_N,Hf_x,Hf_y] = ...
+          Fy_h,Fy_hu_S,Fy_hu_N,Fy_hv_S,Fy_hv_N,Hf_x,Hf_y, ...
+          Cx_L,Cx_R,Cy_S,Cy_N] = ...
     compute_hr_hll_fluxes(h, hu, hv, z, active, g, h_dry)
 
 [ny,nx] = size(h);
@@ -779,6 +643,12 @@ Fy_hv_N = zeros(ny,nx,'like',h);
 
 Hf_x = zeros(ny,nx,'like',h);
 Hf_y = zeros(ny,nx,'like',h);
+
+% Hydrostatic bed corrections of the normal momentum flux, per side.
+Cx_L = zeros(ny,nx,'like',h);
+Cx_R = zeros(ny,nx,'like',h);
+Cy_S = zeros(ny,nx,'like',h);
+Cy_N = zeros(ny,nx,'like',h);
 
 eta = z + h;
 
@@ -820,10 +690,12 @@ if nx > 1
     corrR(~face_active)= 0;
 
     Fx_h(:,1:end-1)    = Fh;
-    Fx_hu_L(:,1:end-1) = Fqn + corrL;
-    Fx_hu_R(:,1:end-1) = Fqn + corrR;
+    Fx_hu_L(:,1:end-1) = Fqn;
+    Fx_hu_R(:,1:end-1) = Fqn;
     Fx_hv_L(:,1:end-1) = Fqt;
     Fx_hv_R(:,1:end-1) = Fqt;
+    Cx_L(:,1:end-1)    = corrL;
+    Cx_R(:,1:end-1)    = corrR;
 
     Hf_x(:,1:end-1) = max(hLs, hRs);
 end
@@ -868,10 +740,12 @@ if ny > 1
     corrN(~face_active) = 0;
 
     Fy_h(2:end,:)    = Fh;
-    Fy_hv_S(2:end,:) = Fqn + corrS;  % normal momentum = hv
-    Fy_hv_N(2:end,:) = Fqn + corrN;
+    Fy_hv_S(2:end,:) = Fqn;          % normal momentum = hv
+    Fy_hv_N(2:end,:) = Fqn;
     Fy_hu_S(2:end,:) = Fqt;          % transverse momentum = hu
     Fy_hu_N(2:end,:) = Fqt;
+    Cy_S(2:end,:)    = corrS;
+    Cy_N(2:end,:)    = corrN;
 
     Hf_y(2:end,:) = max(hSs, hNs);
 end
@@ -999,24 +873,6 @@ end
 
 end
 
-function [hu,hv] = apply_manning_friction_semiimplicit(hu, hv, h, n2, dt, g, h_dry, active)
-
-iswet = active & h > h_dry;
-
-speed_q = sqrt(hu.^2 + hv.^2);  % [m^2/s]
-
-den = ones(size(h), 'like', h);
-den(iswet) = 1 + dt .* g .* n2(iswet) .* speed_q(iswet) ./ max(h(iswet),h_dry).^(7/3);
-den(~isfinite(den) | den <= 0) = 1;
-
-hu(iswet) = hu(iswet) ./ den(iswet);
-hv(iswet) = hv(iswet) ./ den(iswet);
-
-hu(~iswet) = 0;
-hv(~iswet) = 0;
-
-end
-
 function [d_t,outlet_flow,Hf,hu_new,hv_new] = apply_outlet_face_sink( ...
     face_mask, d_t, outlet_flow, Hf, hu_new, hv_new, ...
     C_a, n2, roughness_cell, outlet_type, slope_outlet, ...
@@ -1118,175 +974,6 @@ hv_new(outlet_sub) = hv_new(outlet_sub) .* mom_scale;
 
 end
 
-function [Fx_h,Fx_hu_L,Fx_hu_R,Fx_hv_L,Fx_hv_R, ...
-          Fy_h,Fy_hu_S,Fy_hu_N,Fy_hv_S,Fy_hv_N,Hf_x,Hf_y] = ...
-    compute_raw_hll_fluxes_no_hr(h, hu, hv, active, g, h_dry)
-%COMPUTE_RAW_HLL_FLUXES_NO_HR
-% -------------------------------------------------------------------------
-% Raw HLL shallow-water fluxes without hydrostatic reconstruction.
-%
-% This is useful for simple plane-slope tests where we want to diagnose
-% whether hydrostatic reconstruction is over-diffusing or suppressing
-% acceleration.
-%
-% Bed slope is NOT included here. It must be added explicitly later through:
-%   dhu/dt = -g h dz/dx
-%   dhv/dt = -g h dz/dy
-% -------------------------------------------------------------------------
-
-[ny,nx] = size(h);
-
-Fx_h    = zeros(ny,nx,'like',h);
-Fx_hu_L = zeros(ny,nx,'like',h);
-Fx_hu_R = zeros(ny,nx,'like',h);
-Fx_hv_L = zeros(ny,nx,'like',h);
-Fx_hv_R = zeros(ny,nx,'like',h);
-
-Fy_h    = zeros(ny,nx,'like',h);
-Fy_hu_S = zeros(ny,nx,'like',h);
-Fy_hu_N = zeros(ny,nx,'like',h);
-Fy_hv_S = zeros(ny,nx,'like',h);
-Fy_hv_N = zeros(ny,nx,'like',h);
-
-Hf_x = zeros(ny,nx,'like',h);
-Hf_y = zeros(ny,nx,'like',h);
-
-%% X faces: left cell -> right cell
-if nx > 1
-
-    face_active = active(:,1:end-1) & active(:,2:end);
-
-    hL  = h(:,1:end-1);
-    hR  = h(:,2:end);
-
-    huL = hu(:,1:end-1);
-    hvL = hv(:,1:end-1);
-
-    huR = hu(:,2:end);
-    hvR = hv(:,2:end);
-
-    qnL = huL;   % normal discharge in x
-    qtL = hvL;   % transverse discharge
-
-    qnR = huR;
-    qtR = hvR;
-
-    [Fh,Fqn,Fqt] = hll_normal_flux(hL, qnL, qtL, hR, qnR, qtR, g, h_dry);
-
-    Fh(~face_active)  = 0;
-    Fqn(~face_active) = 0;
-    Fqt(~face_active) = 0;
-
-    Fx_h(:,1:end-1)    = Fh;
-    Fx_hu_L(:,1:end-1) = Fqn;
-    Fx_hu_R(:,1:end-1) = Fqn;
-    Fx_hv_L(:,1:end-1) = Fqt;
-    Fx_hv_R(:,1:end-1) = Fqt;
-
-    Hf_x(:,1:end-1) = max(hL,hR);
-
-end
-
-%% Y faces: south/current cell -> north/up cell
-if ny > 1
-
-    face_active = active(2:end,:) & active(1:end-1,:);
-
-    hS  = h(2:end,:);
-    hN  = h(1:end-1,:);
-
-    huS = hu(2:end,:);
-    hvS = hv(2:end,:);
-
-    huN = hu(1:end-1,:);
-    hvN = hv(1:end-1,:);
-
-    qnS = hvS;   % normal discharge in y/north direction
-    qtS = huS;   % transverse discharge
-
-    qnN = hvN;
-    qtN = huN;
-
-    [Fh,Fqn,Fqt] = hll_normal_flux(hS, qnS, qtS, hN, qnN, qtN, g, h_dry);
-
-    Fh(~face_active)  = 0;
-    Fqn(~face_active) = 0;
-    Fqt(~face_active) = 0;
-
-    Fy_h(2:end,:)    = Fh;
-    Fy_hv_S(2:end,:) = Fqn;
-    Fy_hv_N(2:end,:) = Fqn;
-    Fy_hu_S(2:end,:) = Fqt;
-    Fy_hu_N(2:end,:) = Fqt;
-
-    Hf_y(2:end,:) = max(hS,hN);
-
-end
-
-end
-
-function [dzdx,dzdy] = compute_centered_bed_gradients(z, active, dx)
-%COMPUTE_CENTERED_BED_GRADIENTS
-% -------------------------------------------------------------------------
-% Computes robust centered/one-sided bed gradients.
-%
-% x is positive to the right/east.
-% y is positive upward/north, which corresponds to decreasing row index.
-% -------------------------------------------------------------------------
-
-[ny,nx] = size(z);
-
-dzdx = zeros(ny,nx,'like',z);
-dzdy = zeros(ny,nx,'like',z);
-
-%% Neighbor elevations and active masks
-activeR = false(ny,nx);
-activeL = false(ny,nx);
-activeU = false(ny,nx);
-activeD = false(ny,nx);
-
-zR = z; zL = z; zU = z; zD = z;
-zR(:) = NaN; zL(:) = NaN; zU(:) = NaN; zD(:) = NaN;
-
-if nx > 1
-    activeR(:,1:end-1) = active(:,2:end);
-    activeL(:,2:end)   = active(:,1:end-1);
-
-    zR(:,1:end-1) = z(:,2:end);
-    zL(:,2:end)   = z(:,1:end-1);
-end
-
-if ny > 1
-    activeU(2:end,:)   = active(1:end-1,:);
-    activeD(1:end-1,:) = active(2:end,:);
-
-    zU(2:end,:)   = z(1:end-1,:);
-    zD(1:end-1,:) = z(2:end,:);
-end
-
-%% dz/dx, x positive right
-bothX = active & activeR & activeL;
-onlyR = active & activeR & ~activeL;
-onlyL = active & activeL & ~activeR;
-
-dzdx(bothX) = (zR(bothX) - zL(bothX)) ./ (2*dx);
-dzdx(onlyR) = (zR(onlyR) - z(onlyR)) ./ dx;
-dzdx(onlyL) = (z(onlyL)  - zL(onlyL)) ./ dx;
-
-%% dz/dy, y positive upward/north
-bothY = active & activeU & activeD;
-onlyU = active & activeU & ~activeD;
-onlyD = active & activeD & ~activeU;
-
-dzdy(bothY) = (zU(bothY) - zD(bothY)) ./ (2*dx);
-dzdy(onlyU) = (zU(onlyU) - z(onlyU)) ./ dx;
-dzdy(onlyD) = (z(onlyD)  - zD(onlyD)) ./ dx;
-
-dzdx(~active | ~isfinite(dzdx)) = 0;
-dzdy(~active | ~isfinite(dzdy)) = 0;
-
-end
-
 function [hu,hv] = apply_manning_friction_exact_implicit(hu_star, hv_star, h, n2, dt, g, h_dry, active)
 %APPLY_MANNING_FRICTION_EXACT_IMPLICIT
 % -------------------------------------------------------------------------
@@ -1359,18 +1046,13 @@ hv(~isfinite(hv)) = 0;
 end
 
 function [wall_left, wall_right, wall_up, wall_down] = ...
-    build_reflective_wall_face_masks(active, Outlet_Properties)
+    build_reflective_wall_face_masks(active)
 %BUILD_REFLECTIVE_WALL_FACE_MASKS
 % -------------------------------------------------------------------------
-% Builds face masks for reflective wall boundary conditions.
-%
-% A face is reflective if:
-%   1) the owner cell is active, and
-%   2) the neighboring cell across that face is inactive/outside, and
-%   3) the face is NOT marked as an outlet face in Outlet_Properties.
-%
-% This is face-based, so a corner cell can have one outlet face and one
-% reflective wall face.
+% A face is a reflective wall if its owner cell is active and the cell
+% across it is inactive or outside the grid. Outlet faces are walls too:
+% the outlet sink drains them, and the wall pressure keeps still water at
+% rest (as in Studio).
 % -------------------------------------------------------------------------
 
 [ny,nx] = size(active);
@@ -1394,56 +1076,10 @@ if ny > 1
     activeD(1:end-1,:) = active(2:end,:);
 end
 
-% Exterior faces of active cells.
-ext_right = active & ~activeR;
-ext_left  = active & ~activeL;
-ext_up    = active & ~activeU;
-ext_down  = active & ~activeD;
-
-% Outlet face masks, if available.
-out_right = false_mask;
-out_left  = false_mask;
-out_up    = false_mask;
-out_down  = false_mask;
-
-if ~isempty(Outlet_Properties) && isstruct(Outlet_Properties)
-
-    if isfield(Outlet_Properties,'face_right') && ~isempty(Outlet_Properties.face_right)
-        out_right = logical(Outlet_Properties.face_right);
-    end
-
-    if isfield(Outlet_Properties,'face_left') && ~isempty(Outlet_Properties.face_left)
-        out_left = logical(Outlet_Properties.face_left);
-    end
-
-    if isfield(Outlet_Properties,'face_up') && ~isempty(Outlet_Properties.face_up)
-        out_up = logical(Outlet_Properties.face_up);
-    end
-
-    if isfield(Outlet_Properties,'face_down') && ~isempty(Outlet_Properties.face_down)
-        out_down = logical(Outlet_Properties.face_down);
-    end
-
-    % GPU compatibility if active is already on GPU.
-    if isa(active,'gpuArray')
-        out_right = gpuArray(out_right);
-        out_left  = gpuArray(out_left);
-        out_up    = gpuArray(out_up);
-        out_down  = gpuArray(out_down);
-    end
-
-    % Protect against accidental nonmatching outlet masks.
-    if ~isequal(size(out_right), size(active)); out_right = false_mask; end
-    if ~isequal(size(out_left),  size(active)); out_left  = false_mask; end
-    if ~isequal(size(out_up),    size(active)); out_up    = false_mask; end
-    if ~isequal(size(out_down),  size(active)); out_down  = false_mask; end
-end
-
-% Reflective walls are exterior faces that are not outlet faces.
-wall_right = ext_right & ~out_right;
-wall_left  = ext_left  & ~out_left;
-wall_up    = ext_up    & ~out_up;
-wall_down  = ext_down  & ~out_down;
+wall_right = active & ~activeR;
+wall_left  = active & ~activeL;
+wall_up    = active & ~activeU;
+wall_down  = active & ~activeD;
 
 end
 

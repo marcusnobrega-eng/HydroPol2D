@@ -314,7 +314,6 @@ h = h0;
 n = Cfg.n_manning * ones(Cfg.ny, Cfg.nx);
 outflow = zeros(Cfg.ny, Cfg.nx, 5);
 Outlet = outlet_faces(Cfg.ny, Cfg.nx, 'none', false(Cfg.ny, Cfg.nx));
-Outlet.flag_HR_full_momentum = 1;
 
 n_steps = round(Cfg.duration_s / Cfg.dt_s);
 for it = 1:n_steps
