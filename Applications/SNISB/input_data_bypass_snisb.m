@@ -234,6 +234,14 @@ SOIL_table.theta_i       = [0.36;0.41;0.27;0.29;0.38;0.26;0.33;0.26;0.21;0.35;0.
 SOIL_table.Sy            = [0.03;0.04;0.06;0.08;0.09;0.11;0.14;0.18;0.22;0.12;0.25;0.30;0.03];
 SOIL_table.ksat_gw_mm_h  = [6;10;12;20;20;30;152;68;218;68;598;2356;6];
 SOIL_table.Soil_Depth_m  = ones(height(SOIL_table),1);
+% The core reads 15 soil fields; these six take the defaults of
+% Config/input_data_bypass_script.m (and the core's own fallbacks).
+SOIL_table.Ks_multiplier_near_surface = ones(height(SOIL_table),1);
+SOIL_table.Ks_multiplier_root_zone    = ones(height(SOIL_table),1);
+SOIL_table.Ks_multiplier_transmission = ones(height(SOIL_table),1);
+SOIL_table.Ltop_m                     = 0.05 .* ones(height(SOIL_table),1);
+SOIL_table.dh_max_m                   = ones(height(SOIL_table),1);
+SOIL_table.l_vg                       = 0.5 .* ones(height(SOIL_table),1);
 InputData_Bypass.SOIL.table = SOIL_table;
 
 %% Inflow hydrograph
