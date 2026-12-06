@@ -27,11 +27,12 @@ class Check:
     driver: str
     pass_file: str | None = None
     profile: str = "full"
+    post: str | None = None  # Python script that writes the pass file from the driver's output
 
 
 CHECKS = (
     Check("bundled TopoToolbox runtime", "", profile="fast"),
-    Check("canopy interception", "Validation/Canopy_Interception/SingleCell_Storage_Balance/run_canopy_interception_model.m", "Validation/Canopy_Interception/SingleCell_Storage_Balance/Outputs/Validation/Pass_Fail.csv", "fast"),
+    Check("canopy interception", "Validation/Canopy_Interception/SingleCell_Storage_Balance/run_canopy_interception_model.m", "Validation/Canopy_Interception/SingleCell_Storage_Balance/Outputs/Validation/Pass_Fail.csv", "fast", post="Validation/Canopy_Interception/SingleCell_Storage_Balance/compare_canopy_interception.py"),
     Check("snow", "Validation/Snow/ColdWarmPartition_Melt/run_snow_model.m", "Validation/Snow/ColdWarmPartition_Melt/Outputs/Validation/Pass_Fail.csv", "fast"),
     Check("layered-soil dynamics", "Validation/Infiltration/LayeredSoil_Profile/run_layered_soil_dynamics_test.m", "Validation/Infiltration/LayeredSoil_Profile/Outputs/Validation/Layered_Dynamics_Pass_Fail.csv", "fast"),
     Check("V-tilted infiltration equations", "Validation/Infiltration/VTilted_Infiltration/run_vtilted_infiltration_validation_suite.m", "Validation/Infiltration/VTilted_Infiltration/Outputs/Validation/VTilted_Infiltration_Pass_Fail.csv", "full"),
@@ -149,6 +150,9 @@ def read_pass_file(path: Path) -> tuple[int, int, list[str]]:
 
 def run_check(matlab: str, root: Path, check: Check) -> dict[str, str | int | float]:
     started = time.monotonic()
+    if check.pass_file:
+        # A pass file left by an earlier run must not count for this one.
+        (root / check.pass_file).unlink(missing_ok=True)
     if not check.driver:
         expression = matlab_runtime_command(root)
     else:
@@ -173,6 +177,17 @@ def run_check(matlab: str, root: Path, check: Check) -> dict[str, str | int | fl
         "diagnostics": "",
         "status": "failed" if process.returncode else "passed",
     }
+    if not process.returncode and check.post:
+        process = subprocess.run(
+            [sys.executable, str(root / check.post)],
+            cwd=root,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        result["exit_code"] = process.returncode
+        result["elapsed_s"] = round(time.monotonic() - started, 2)
+        result["status"] = "failed" if process.returncode else "passed"
     if process.returncode:
         result["diagnostics"] = process.stdout[-3000:].replace("\n", " | ")
         return result
