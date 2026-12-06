@@ -179,9 +179,8 @@ Portuguese and Spanish, has the full manual:
 
 ## Versions
 
-This repository is at **v1.19.0-rc2** ([release notes](RELEASE_NOTES_v1.19.0-rc2.md)), a release
-candidate. It matches HydroPol2D Studio 0.9.0rc2. Version `v1.17.0` stays the stable reference
-until the last hardware and packaging checks pass.
+This repository is at **v1.19.0** ([release notes](RELEASE_NOTES_v1.19.0.md)). It goes with
+HydroPol2D Studio 0.10.1 and runs the model packages and starter models that Studio exports.
 
 ## Data sources of the examples
 
